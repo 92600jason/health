@@ -150,6 +150,7 @@ interface ExerciseItem {
 interface DaySchedule {
   day: string;
   isRest: boolean;
+  targetCategories?: string[];
   exercises: { name: string; category: string; isOneArm: boolean; type: ExerciseType }[];
 }
 
@@ -267,6 +268,10 @@ export default function GymTracker() {
   const [workoutLogs, setWorkoutLogs] = useState<WorkoutLog[]>([]);
 
   const [newRoutineName, setNewRoutineName] = useState("");
+  const [moveMode, setMoveMode] = useState<{ day: string; mode: "swap" | "copy" } | null>(null);
+  const [pickerDay, setPickerDay] = useState<string | null>(null);
+  const [pickerSearch, setPickerSearch] = useState("");
+  const [pickerShowAll, setPickerShowAll] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState<Record<string, DaySchedule>>(
     DAYS.reduce((acc, day) => {
       acc[day] = { day, isRest: false, exercises: [] };
@@ -512,22 +517,95 @@ export default function GymTracker() {
     }
   };
 
+  // 휴식일/운동일 전환 — 종목은 지우지 않고 보존 (운동일로 되돌리면 그대로 복원)
   const toggleRestDay = (day: string) => {
     setEditingSchedule((prev) => ({
       ...prev,
-      [day]: { ...prev[day], isRest: !prev[day].isRest, exercises: !prev[day].isRest ? [] : prev[day].exercises },
+      [day]: { ...prev[day], isRest: !prev[day].isRest },
     }));
   };
 
-  const addExerciseToScheduleDay = (day: string, exId: string) => {
-    const found = exerciseDb.find((e) => e.id === exId);
-    if (!found) return;
-    const exerciseToAdd = { name: found.name, category: found.category, isOneArm: found.isOneArm, type: found.type };
-
+  // 두 요일의 루틴을 통째로 맞바꾸기 (빈 요일/휴식일과 바꾸면 이동처럼 동작)
+  const swapDays = (a: string, b: string) => {
     setEditingSchedule((prev) => ({
       ...prev,
-      [day]: { ...prev[day], exercises: [...prev[day].exercises, exerciseToAdd] },
+      [a]: { ...JSON.parse(JSON.stringify(prev[b])), day: a },
+      [b]: { ...JSON.parse(JSON.stringify(prev[a])), day: b },
     }));
+  };
+
+  // 한 요일의 루틴을 다른 요일로 복사 (대상 요일 내용은 덮어씀)
+  const copyDay = (from: string, to: string) => {
+    setEditingSchedule((prev) => ({
+      ...prev,
+      [to]: { ...JSON.parse(JSON.stringify(prev[from])), day: to },
+    }));
+  };
+
+  const applyMove = (from: string, to: string) => {
+    if (!moveMode) return;
+    if (moveMode.mode === "swap") {
+      swapDays(from, to);
+    } else {
+      const target = editingSchedule[to];
+      if (target && target.exercises.length > 0 && !confirm(`${to}의 기존 종목이 ${from} 루틴으로 덮어써져요. 계속할까요?`)) return;
+      copyDay(from, to);
+    }
+    setMoveMode(null);
+  };
+
+  // 주 전체를 하루씩 밀기 (휴식일 포함, 일요일 → 월요일로 이어짐)
+  const shiftWeek = (offset: number) => {
+    setEditingSchedule((prev) => {
+      const next: Record<string, DaySchedule> = {};
+      DAYS.forEach((d, i) => {
+        const to = DAYS[(i + offset + DAYS.length) % DAYS.length];
+        next[to] = { ...JSON.parse(JSON.stringify(prev[d])), day: to };
+      });
+      return next;
+    });
+    setMoveMode(null);
+  };
+
+  // 요일별 오늘의 부위(가슴·삼두 등) 선택 — 종목 목록을 그 부위로 좁혀서 보여줌
+  const toggleTargetCategory = (day: string, cat: string) => {
+    setEditingSchedule((prev) => {
+      const cur = prev[day].targetCategories ?? [];
+      const next = cur.includes(cat) ? cur.filter((c) => c !== cat) : [...cur, cat];
+      return { ...prev, [day]: { ...prev[day], targetCategories: next } };
+    });
+  };
+
+  const isSameExercise = (
+    a: { name: string; category: string; isOneArm: boolean; type: ExerciseType },
+    b: { name: string; category: string; isOneArm: boolean; type: ExerciseType }
+  ) => a.name === b.name && a.category === b.category && a.isOneArm === b.isOneArm && a.type === b.type;
+
+  // 종목 목록에서 탭하면 추가, 이미 들어 있으면 제거 (여러 개를 연달아 고를 수 있음)
+  const toggleExerciseInDay = (day: string, ex: ExerciseDef) => {
+    const item = { name: ex.name, category: ex.category, isOneArm: ex.isOneArm, type: ex.type };
+    setEditingSchedule((prev) => {
+      const list = prev[day].exercises;
+      const idx = list.findIndex((e) => isSameExercise(e, item));
+      const exercises = idx >= 0 ? list.filter((_, i) => i !== idx) : [...list, item];
+      return { ...prev, [day]: { ...prev[day], exercises } };
+    });
+  };
+
+  const getPickerList = (day: string): ExerciseDef[] => {
+    const targets = editingSchedule[day]?.targetCategories ?? [];
+    const q = pickerSearch.trim().toLowerCase();
+    const order = (c: string) => {
+      const i = CATEGORIES.indexOf(c);
+      return i === -1 ? CATEGORIES.length : i;
+    };
+    return exerciseDb
+      .filter((ex) => {
+        if (q && !`${ex.name} ${ex.category}`.toLowerCase().includes(q)) return false;
+        if (!q && targets.length > 0 && !pickerShowAll && !targets.includes(ex.category)) return false;
+        return true;
+      })
+      .sort((a, b) => order(a.category) - order(b.category));
   };
 
   const removeExerciseFromScheduleDay = (day: string, exIdx: number) => {
@@ -555,12 +633,23 @@ export default function GymTracker() {
   const startEditRoutine = (routine: WeeklyRoutine) => {
     setEditingRoutineId(routine.id);
     setNewRoutineName(routine.name);
-    setEditingSchedule(JSON.parse(JSON.stringify(routine.schedule)));
+    setEditingSchedule(
+      DAYS.reduce((acc, day) => {
+        acc[day] = routine.schedule[day]
+          ? JSON.parse(JSON.stringify(routine.schedule[day]))
+          : { day, isRest: false, exercises: [] };
+        return acc;
+      }, {} as Record<string, DaySchedule>)
+    );
+    setMoveMode(null);
+    setPickerDay(null);
   };
 
   const cancelEditRoutine = () => {
     setEditingRoutineId(null);
     setNewRoutineName("");
+    setMoveMode(null);
+    setPickerDay(null);
     setEditingSchedule(
       DAYS.reduce((acc, day) => {
         acc[day] = { day, isRest: false, exercises: [] };
@@ -1187,43 +1276,117 @@ export default function GymTracker() {
               className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-sm text-slate-100"
             />
 
+            <div className="flex items-center justify-between gap-2 bg-slate-800/40 border border-slate-700/60 rounded-lg p-2">
+              <span className="text-[11px] text-slate-400">주 전체 이동 (휴식일 포함)</span>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={() => shiftWeek(-1)}
+                  className="text-xs px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-300"
+                >
+                  ◀ 하루 앞으로
+                </button>
+                <button
+                  onClick={() => shiftWeek(1)}
+                  className="text-xs px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-300"
+                >
+                  하루 뒤로 ▶
+                </button>
+              </div>
+            </div>
+
             <div className="space-y-3">
               {DAYS.map((day) => {
-                const dayConfig = editingSchedule[day];
+                const dayConfig = editingSchedule[day] ?? { day, isRest: false, exercises: [] };
+                const targets = dayConfig.targetCategories ?? [];
                 return (
                   <div key={day} className="bg-slate-800/60 p-3 rounded-lg border border-slate-700/60 space-y-2">
-                    <div className="flex justify-between items-center">
+                    <div className="flex justify-between items-center gap-2">
                       <span className="font-bold text-sm text-slate-200">{day}</span>
-                      <button
-                        onClick={() => toggleRestDay(day)}
-                        className={`text-xs px-2.5 py-1 rounded font-bold ${
-                          dayConfig.isRest
-                            ? "bg-red-900/60 text-red-300 border border-red-700"
-                            : "bg-emerald-900/60 text-emerald-300 border border-emerald-700"
-                        }`}
-                      >
-                        {dayConfig.isRest ? "💤 휴식일" : "🏋️ 운동일"}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() =>
+                            setMoveMode(moveMode?.day === day && moveMode.mode === "swap" ? null : { day, mode: "swap" })
+                          }
+                          className={`text-xs px-2 py-1 rounded border ${
+                            moveMode?.day === day && moveMode.mode === "swap"
+                              ? "bg-purple-700 border-purple-500 text-white"
+                              : "bg-slate-900 border-slate-700 text-slate-300"
+                          }`}
+                        >
+                          ↔ 이동
+                        </button>
+                        <button
+                          onClick={() =>
+                            setMoveMode(moveMode?.day === day && moveMode.mode === "copy" ? null : { day, mode: "copy" })
+                          }
+                          className={`text-xs px-2 py-1 rounded border ${
+                            moveMode?.day === day && moveMode.mode === "copy"
+                              ? "bg-purple-700 border-purple-500 text-white"
+                              : "bg-slate-900 border-slate-700 text-slate-300"
+                          }`}
+                        >
+                          ⧉ 복사
+                        </button>
+                        <button
+                          onClick={() => toggleRestDay(day)}
+                          className={`text-xs px-2.5 py-1 rounded font-bold ${
+                            dayConfig.isRest
+                              ? "bg-red-900/60 text-red-300 border border-red-700"
+                              : "bg-emerald-900/60 text-emerald-300 border border-emerald-700"
+                          }`}
+                        >
+                          {dayConfig.isRest ? "💤 휴식일" : "🏋️ 운동일"}
+                        </button>
+                      </div>
                     </div>
+
+                    {moveMode?.day === day && (
+                      <div className="bg-slate-900 border border-slate-700 rounded p-2 space-y-1.5">
+                        <p className="text-[11px] text-slate-400">
+                          {moveMode.mode === "swap"
+                            ? `${day} 루틴을 어느 요일과 맞바꿀까요? (쉬는 날이나 빈 요일과 바꾸면 이동처럼 돼요)`
+                            : `${day} 루틴을 어느 요일로 복사할까요? (그 요일 내용은 덮어써져요)`}
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {DAYS.filter((d) => d !== day).map((d) => (
+                            <button
+                              key={d}
+                              onClick={() => applyMove(day, d)}
+                              className="text-xs px-2.5 py-1 rounded bg-slate-800 border border-slate-600 text-slate-200"
+                            >
+                              {d.replace("요일", "")}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {dayConfig.isRest && dayConfig.exercises.length > 0 && (
+                      <p className="text-[11px] text-slate-500">
+                        종목 {dayConfig.exercises.length}개는 보존돼 있어요 (운동일로 바꾸면 다시 나와요)
+                      </p>
+                    )}
 
                     {!dayConfig.isRest && (
                       <div className="space-y-2">
-                        <select
-                          onChange={(e) => {
-                            if (e.target.value) {
-                              addExerciseToScheduleDay(day, e.target.value);
-                              e.target.value = "";
-                            }
-                          }}
-                          className="w-full bg-slate-900 border border-slate-700 text-xs text-slate-300 rounded p-1.5"
-                        >
-                          <option value="">+ {day} 운동 종목 추가</option>
-                          {exerciseDb.map((ex) => (
-                            <option key={ex.id} value={ex.id}>
-                              [{ex.category}] {getTagString(ex.name, ex.isOneArm, ex.category)} {cleanName(ex.name)}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex flex-wrap gap-1">
+                          {CATEGORIES.filter((c) => c !== "전체").map((cat) => {
+                            const on = targets.includes(cat);
+                            return (
+                              <button
+                                key={cat}
+                                onClick={() => toggleTargetCategory(day, cat)}
+                                className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                                  on
+                                    ? "bg-blue-600 border-blue-500 text-white"
+                                    : "bg-slate-900 border-slate-700 text-slate-400"
+                                }`}
+                              >
+                                {cat}
+                              </button>
+                            );
+                          })}
+                        </div>
 
                         {dayConfig.exercises.length > 0 && (
                           <div className="flex flex-wrap gap-1">
@@ -1255,6 +1418,65 @@ export default function GymTracker() {
                                 </button>
                               </span>
                             ))}
+                          </div>
+                        )}
+
+                        <button
+                          onClick={() => {
+                            setPickerDay(pickerDay === day ? null : day);
+                            setPickerSearch("");
+                            setPickerShowAll(false);
+                          }}
+                          className="w-full text-xs py-1.5 rounded border border-dashed border-slate-600 text-slate-300"
+                        >
+                          {pickerDay === day ? "▲ 종목 목록 닫기" : "+ 종목 추가"}
+                        </button>
+
+                        {pickerDay === day && (
+                          <div className="bg-slate-900 border border-slate-700 rounded-lg p-2 space-y-2">
+                            <input
+                              type="text"
+                              placeholder="종목 검색"
+                              value={pickerSearch}
+                              onChange={(e) => setPickerSearch(e.target.value)}
+                              className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-xs text-slate-100"
+                            />
+                            {targets.length > 0 && !pickerSearch.trim() && (
+                              <button
+                                onClick={() => setPickerShowAll((v) => !v)}
+                                className="text-[11px] text-blue-400 underline"
+                              >
+                                {pickerShowAll ? `${targets.join("·")}만 보기` : "다른 부위도 보기"}
+                              </button>
+                            )}
+                            {targets.length === 0 && !pickerSearch.trim() && (
+                              <p className="text-[11px] text-slate-500">위에서 부위를 고르면 그 부위 종목만 보여요.</p>
+                            )}
+                            <div className="max-h-56 overflow-y-auto space-y-1">
+                              {getPickerList(day).length === 0 ? (
+                                <p className="text-xs text-slate-500 p-2">해당하는 종목이 없어요.</p>
+                              ) : (
+                                getPickerList(day).map((ex) => {
+                                  const selected = dayConfig.exercises.some((e) => isSameExercise(e, ex));
+                                  return (
+                                    <button
+                                      key={ex.id}
+                                      onClick={() => toggleExerciseInDay(day, ex)}
+                                      className={`w-full text-left text-xs px-2 py-1.5 rounded border flex justify-between items-center gap-2 ${
+                                        selected
+                                          ? "bg-blue-900/50 border-blue-600 text-blue-200"
+                                          : "bg-slate-800 border-slate-700 text-slate-300"
+                                      }`}
+                                    >
+                                      <span>
+                                        [{ex.category}] {getTagString(ex.name, ex.isOneArm, ex.category)} {cleanName(ex.name)}
+                                      </span>
+                                      <span className="font-bold">{selected ? "✓" : "+"}</span>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>
