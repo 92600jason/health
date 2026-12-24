@@ -12,12 +12,17 @@ import {
   type WorkoutLog,
 } from "../../../lib/gym-summary";
 
-export const maxDuration = 30;
+export const maxDuration = 45;
 
 // 하루 사용 한도 (환경변수 AI_DAILY_LIMIT로 조절, 기본 5회)
 const DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT ?? 5);
 // 모델 이름은 바뀔 수 있어서 환경변수로 뺐어요 (GEMINI_MODEL)
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.7-flash";
+// (선택) 기본 모델이 계속 바쁠 때 대신 써볼 모델 — 환경변수 GEMINI_FALLBACK_MODEL
+const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "";
+// 구글 서버가 일시적으로 바쁠 때 나는 에러 번호들 — 이때는 자동으로 다시 시도
+const RETRYABLE = new Set([500, 502, 503, 504]);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Mode = "weekly" | "day" | "routine";
 type Advice = { headline: string; good: string[]; improve: string[]; next: string[]; evidence: string[] };
@@ -69,6 +74,38 @@ function parseAdvice(text: string): Advice | null {
   } catch {
     return null;
   }
+}
+
+async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
+  const deadline = Date.now() + 40000;
+  let lastStatus: number | null = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 4000) break;
+    // 앞의 두 번은 기본 모델, 그래도 안 되면 (설정돼 있으면) 대체 모델로 시도
+    const model = attempt >= 2 && FALLBACK_MODEL && FALLBACK_MODEL !== MODEL ? FALLBACK_MODEL : MODEL;
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
+        }),
+        signal: AbortSignal.timeout(Math.min(15000, remaining - 1000)),
+      });
+      if (!RETRYABLE.has(res.status)) return { res, lastStatus: res.status };
+      lastStatus = res.status;
+      const detail = await res.text().catch(() => "");
+      console.error(`Gemini 일시 오류 ${res.status} (모델 ${model}, ${attempt + 1}번째 시도)`, detail.slice(0, 300));
+    } catch (err) {
+      lastStatus = null;
+      console.error(`Gemini 호출 실패 (모델 ${model}, ${attempt + 1}번째 시도)`, err);
+    }
+    await sleep(1000 * (attempt + 1));
+  }
+  return { res: null, lastStatus };
 }
 
 type GeminiResponse = {
@@ -125,21 +162,15 @@ export async function POST(request: Request) {
 
   const userPrompt = `${TASKS[mode]}\n\n요약 데이터:\n${JSON.stringify(summary)}`;
 
-  let res: Response;
-  try {
-    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
-      }),
-      signal: AbortSignal.timeout(25000),
-    });
-  } catch (err) {
-    console.error("Gemini 호출 실패:", err);
-    return fail("AI 서버에 연결하지 못했어요. 잠시 후 다시 시도해주세요.", 504);
+  const { res, lastStatus } = await callGeminiWithRetry(apiKey, userPrompt);
+  if (!res) {
+    return fail(
+      lastStatus === 503
+        ? "지금 구글 AI 서버가 많이 바빠요. 잠시 뒤에 다시 시도해주세요. (횟수는 차감되지 않았어요)"
+        : "AI 서버에 연결하지 못했어요. 잠시 후 다시 시도해주세요. (횟수는 차감되지 않았어요)",
+      503,
+      "BUSY"
+    );
   }
 
   if (!res.ok) {
