@@ -192,6 +192,15 @@ const getTodayString = () => {
 
 // ─── 그 날짜에 보여줄 운동: 저장된 기록이 있으면 그걸, 없으면 빈 운동 ───
 type Workout = { title: string; exercises: ExerciseItem[] };
+type GymSettings = { goal?: string; experience?: string; daysPerWeek?: number };
+type AiAdvice = { headline: string; good: string[]; improve: string[]; next: string[]; evidence: string[] };
+type AiPanel = {
+  title: string;
+  loading: boolean;
+  error: string | null;
+  advice: AiAdvice | null;
+  remaining: number | null;
+};
 type Draft = { date: string; title: string; exercises: ExerciseItem[] };
 
 const workoutFor = (date: string, logs: WorkoutLog[]): Workout => {
@@ -268,6 +277,9 @@ export default function GymTracker() {
   const [workoutLogs, setWorkoutLogs] = useState<WorkoutLog[]>([]);
 
   const [newRoutineName, setNewRoutineName] = useState("");
+  const [settings, setSettings] = useState<GymSettings>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aiPanel, setAiPanel] = useState<AiPanel | null>(null);
   const [moveMode, setMoveMode] = useState<{ day: string; mode: "swap" | "copy" } | null>(null);
   const [pickerDay, setPickerDay] = useState<string | null>(null);
   const [pickerSearch, setPickerSearch] = useState("");
@@ -334,6 +346,7 @@ export default function GymTracker() {
           );
         }
         if (data.routines) setRoutines(data.routines.map(normalizeRoutine));
+        if (data.settings) setSettings(data.settings);
         if (data.logs) {
           logs = data.logs.map(normalizeLog);
           setWorkoutLogs(logs);
@@ -397,6 +410,7 @@ export default function GymTracker() {
       routines?: WeeklyRoutine[];
       logs?: WorkoutLog[];
       draft?: Draft | null;
+      settings?: GymSettings;
     },
     opts: { silent?: boolean } = {}
   ): Promise<boolean> => {
@@ -422,6 +436,46 @@ export default function GymTracker() {
       }
       return false;
     }
+  };
+
+  // ─── AI 코치: 서버가 내 기록을 요약해서 Gemini에게 물어보고 조언을 받아와요 ───
+  const askAi = async (
+    mode: "weekly" | "day" | "routine",
+    opts: { title: string; date?: string; routineId?: string }
+  ) => {
+    setAiPanel({ title: opts.title, loading: true, error: null, advice: null, remaining: null });
+    try {
+      const res = await apiFetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, today: getTodayString(), date: opts.date, routineId: opts.routineId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAiPanel({
+          title: opts.title,
+          loading: false,
+          error: data.error ?? `오류가 났어요 (${res.status})`,
+          advice: null,
+          remaining: null,
+        });
+        return;
+      }
+      setAiPanel({ title: opts.title, loading: false, error: null, advice: data.advice, remaining: data.remaining ?? null });
+    } catch {
+      setAiPanel({
+        title: opts.title,
+        loading: false,
+        error: "네트워크 오류예요. 연결을 확인하고 다시 시도해주세요.",
+        advice: null,
+        remaining: null,
+      });
+    }
+  };
+
+  const saveSettings = async () => {
+    const ok = await syncToServer({ settings });
+    if (ok) alert("목표 설정을 저장했어요. 다음 조언부터 반영돼요.");
   };
 
   const handleDateChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1502,6 +1556,13 @@ export default function GymTracker() {
                   <h4 className="font-bold text-slate-100">{r.name}</h4>
                   <div className="flex items-center gap-2">
                     <button
+                      onClick={() => askAi("routine", { title: `🤖 ${r.name} 점검`, routineId: r.id })}
+                      disabled={aiPanel?.loading}
+                      className="bg-purple-900/60 disabled:opacity-50 text-purple-200 text-xs px-2.5 py-1 rounded font-bold border border-purple-700"
+                    >
+                      🤖 점검
+                    </button>
+                    <button
                       onClick={() => startEditRoutine(r)}
                       className="bg-slate-800 text-slate-300 text-xs px-2.5 py-1 rounded font-bold border border-slate-700"
                     >
@@ -1524,6 +1585,78 @@ export default function GymTracker() {
       {/* 3. 기록 달력 탭 */}
       {activeTab === "history" && (
         <section className="space-y-6">
+          <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-3">
+            <div className="flex justify-between items-center">
+              <h3 className="text-sm font-bold text-slate-200">🤖 AI 코치</h3>
+              <button onClick={() => setSettingsOpen((v) => !v)} className="text-xs text-slate-400 underline">
+                🎯 내 목표 설정
+              </button>
+            </div>
+
+            {settingsOpen && (
+              <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-3 space-y-2">
+                <label className="block text-xs text-slate-400">
+                  운동 목표
+                  <select
+                    value={settings.goal ?? ""}
+                    onChange={(e) => setSettings((p) => ({ ...p, goal: e.target.value || undefined }))}
+                    className="mt-1 w-full bg-slate-900 border border-slate-700 rounded p-1.5 text-xs text-slate-200"
+                  >
+                    <option value="">선택 안 함</option>
+                    <option value="근비대(근육량 늘리기)">근비대(근육량 늘리기)</option>
+                    <option value="근력 향상">근력 향상</option>
+                    <option value="체지방 감량">체지방 감량</option>
+                    <option value="건강 유지">건강 유지</option>
+                  </select>
+                </label>
+                <label className="block text-xs text-slate-400">
+                  운동 경력
+                  <select
+                    value={settings.experience ?? ""}
+                    onChange={(e) => setSettings((p) => ({ ...p, experience: e.target.value || undefined }))}
+                    className="mt-1 w-full bg-slate-900 border border-slate-700 rounded p-1.5 text-xs text-slate-200"
+                  >
+                    <option value="">선택 안 함</option>
+                    <option value="6개월 미만">6개월 미만</option>
+                    <option value="6개월~2년">6개월~2년</option>
+                    <option value="2년 이상">2년 이상</option>
+                  </select>
+                </label>
+                <label className="block text-xs text-slate-400">
+                  주당 운동하고 싶은 일수
+                  <select
+                    value={settings.daysPerWeek ?? ""}
+                    onChange={(e) =>
+                      setSettings((p) => ({ ...p, daysPerWeek: e.target.value ? Number(e.target.value) : undefined }))
+                    }
+                    className="mt-1 w-full bg-slate-900 border border-slate-700 rounded p-1.5 text-xs text-slate-200"
+                  >
+                    <option value="">선택 안 함</option>
+                    {[2, 3, 4, 5, 6].map((n) => (
+                      <option key={n} value={n}>
+                        주 {n}일
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button onClick={saveSettings} className="w-full py-2 bg-blue-600 text-white text-xs font-bold rounded">
+                  저장
+                </button>
+              </div>
+            )}
+
+            <button
+              onClick={() => askAi("weekly", { title: "📊 이번 주 리뷰" })}
+              disabled={aiPanel?.loading}
+              className="w-full py-2.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-sm font-bold rounded-lg"
+            >
+              📊 이번 주 리뷰 받기
+            </button>
+            <p className="text-[10px] text-slate-500 leading-relaxed">
+              최근 운동 기록을 숫자로 요약해서 구글 Gemini에 보내 조언을 받아요. 무료 이용분은 입력 내용이 구글 서비스 개선에
+              쓰일 수 있어요. 조언은 참고용이에요.
+            </p>
+          </div>
           <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-4">
             <div className="flex justify-between items-center">
               <button
@@ -1577,6 +1710,15 @@ export default function GymTracker() {
                   📅 {viewingLogDate} 운동 상세
                 </h4>
                 <div className="flex gap-2">
+                  {selectedLogDetail && (
+                    <button
+                      onClick={() => askAi("day", { title: `🤖 ${viewingLogDate} 피드백`, date: viewingLogDate })}
+                      disabled={aiPanel?.loading}
+                      className="bg-slate-700 disabled:opacity-50 text-white text-xs px-2.5 py-1 rounded font-bold"
+                    >
+                      🤖 이날 피드백
+                    </button>
+                  )}
                   {selectedLogDetail && (
                     <button
                       onClick={() => importLogToToday(selectedLogDetail)}
@@ -1777,6 +1919,70 @@ export default function GymTracker() {
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {aiPanel && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" onClick={() => !aiPanel.loading && setAiPanel(null)}>
+          <div
+            className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg max-h-[85vh] overflow-y-auto p-4 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex justify-between items-center">
+              <h3 className="font-bold text-slate-100">{aiPanel.title}</h3>
+              <button onClick={() => setAiPanel(null)} className="text-slate-400 text-sm font-bold">
+                ✕
+              </button>
+            </div>
+
+            {aiPanel.loading && <p className="text-sm text-slate-400 py-6 text-center">기록을 분석하고 있어요… (몇 초 걸려요)</p>}
+
+            {aiPanel.error && (
+              <p className="text-sm text-red-300 bg-red-950/50 border border-red-800 rounded-lg p-3">{aiPanel.error}</p>
+            )}
+
+            {aiPanel.advice && (
+              <div className="space-y-4">
+                <p className="text-sm font-bold text-blue-300">{aiPanel.advice.headline}</p>
+                {(
+                  [
+                    ["👍 잘한 점", aiPanel.advice.good],
+                    ["🔧 개선할 점", aiPanel.advice.improve],
+                    ["➡️ 다음에 해볼 것", aiPanel.advice.next],
+                  ] as [string, string[]][]
+                )
+                  .filter(([, items]) => items.length > 0)
+                  .map(([label, items]) => (
+                    <div key={label} className="space-y-1">
+                      <h4 className="text-xs font-bold text-slate-400">{label}</h4>
+                      <ul className="space-y-1">
+                        {items.map((t, i) => (
+                          <li key={i} className="text-sm text-slate-200 leading-relaxed">
+                            · {t}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                {aiPanel.advice.evidence.length > 0 && (
+                  <div className="space-y-1 border-t border-slate-800 pt-3">
+                    <h4 className="text-xs font-bold text-slate-500">📎 근거로 쓴 숫자</h4>
+                    <ul className="space-y-0.5">
+                      {aiPanel.advice.evidence.map((t, i) => (
+                        <li key={i} className="text-xs text-slate-500">
+                          · {t}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <p className="text-[10px] text-slate-500">
+                  AI 조언은 참고용이에요. 통증이 있으면 전문가와 상담하세요.
+                  {aiPanel.remaining !== null && ` (오늘 남은 횟수 ${aiPanel.remaining}회)`}
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}
