@@ -16,20 +16,56 @@ export const maxDuration = 45;
 
 // 하루 사용 한도 (환경변수 AI_DAILY_LIMIT로 조절, 기본 5회)
 const DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT ?? 5);
-// 쓸 모델 목록 — 앞에서부터 시도하고, 바쁘거나(503) 없는 모델(404)이면 다음 모델로 넘어가요.
-// GEMINI_MODEL(첫 번째로 쓸 모델), GEMINI_FALLBACK_MODEL(쉼표로 여러 개 가능)로 바꿀 수 있어요.
-const MODELS = [
-  ...new Set(
-    [
-      process.env.GEMINI_MODEL || "gemini-3.7-flash",
-      ...(process.env.GEMINI_FALLBACK_MODEL || "").split(","),
-      "gemini-3.5-flash",
-      "gemini-2.5-flash",
-    ]
-      .map((m) => m.trim())
-      .filter(Boolean)
-  ),
-];
+// 직접 지정한 모델 — GEMINI_MODEL(우선), GEMINI_FALLBACK_MODEL(쉼표로 여러 개 가능)
+const CONFIGURED_MODELS = [
+  process.env.GEMINI_MODEL || "gemini-3.7-flash",
+  ...(process.env.GEMINI_FALLBACK_MODEL || "").split(","),
+]
+  .map((m) => m.trim())
+  .filter(Boolean);
+
+// 지금 이 API 키로 쓸 수 있는 텍스트용 flash 모델을 구글에서 직접 조회 (30분 캐시)
+// → 모델 이름을 추측하지 않아도 되고, 바쁜 모델이 있으면 다른 모델로 넘어갈 수 있어요.
+type ModelInfo = { name?: string; supportedGenerationMethods?: string[] };
+let discovered: { at: number; names: string[] } | null = null;
+let lastGoodModel: string | null = null;
+
+async function discoverModels(apiKey: string): Promise<string[]> {
+  if (discovered && Date.now() - discovered.at < 30 * 60 * 1000) return discovered.names;
+  try {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
+      headers: { "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { models?: ModelInfo[] };
+    const version = (n: string) => Number(n.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] ?? 0);
+    const names = (data.models ?? [])
+      .filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
+      .map((m) => (m.name ?? "").replace(/^models\//, ""))
+      .filter((n) => /^gemini-(?:[\d.]+-)?flash/.test(n) && !/(image|tts|audio|live|embed|robot|computer|exp|vision)/.test(n))
+      .sort((x, y) => {
+        const px = /preview/.test(x) ? 1 : 0;
+        const py = /preview/.test(y) ? 1 : 0;
+        if (px !== py) return px - py; // 정식 버전 먼저
+        const lx = /lite/.test(x) ? 1 : 0;
+        const ly = /lite/.test(y) ? 1 : 0;
+        if (lx !== ly) return lx - ly; // lite는 뒤로
+        return version(y) - version(x); // 최신 버전 먼저
+      });
+    discovered = { at: Date.now(), names };
+    console.log("사용 가능한 Gemini flash 모델:", names.join(", ") || "(없음)");
+    return names;
+  } catch (err) {
+    console.error("모델 목록 조회 실패", err);
+    return [];
+  }
+}
+
+async function getModelOrder(apiKey: string): Promise<string[]> {
+  const found = await discoverModels(apiKey);
+  return [...new Set([...(lastGoodModel ? [lastGoodModel] : []), ...CONFIGURED_MODELS, ...found])];
+}
 // 구글 서버가 일시적으로 바쁠 때 나는 에러 번호들 — 이때는 자동으로 다시 시도
 const RETRYABLE = new Set([500, 502, 503, 504]);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -88,14 +124,15 @@ function parseAdvice(text: string): Advice | null {
 
 async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
   const deadline = Date.now() + 40000;
+  const models = await getModelOrder(apiKey);
   const missing = new Set<string>();
   let lastStatus: number | null = null;
 
   for (let round = 0; round < 2; round++) {
-    for (const model of MODELS) {
+    for (const model of models) {
       if (missing.has(model)) continue;
       const remaining = deadline - Date.now();
-      if (remaining < 4000) return { res: null, model: null, lastStatus, allMissing: false };
+      if (remaining < 4000) return { res: null, model: null, models, lastStatus, allMissing: false };
       try {
         const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
           method: "POST",
@@ -105,7 +142,7 @@ async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
             generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
           }),
-          signal: AbortSignal.timeout(Math.min(12000, remaining - 1000)),
+          signal: AbortSignal.timeout(Math.min(9000, remaining - 1000)),
         });
         if (res.status === 404) {
           missing.add(model);
@@ -113,7 +150,10 @@ async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
           console.error(`Gemini 모델을 찾지 못함: ${model} (다음 모델로 넘어가요)`);
           continue;
         }
-        if (!RETRYABLE.has(res.status)) return { res, model, lastStatus: res.status, allMissing: false };
+        if (!RETRYABLE.has(res.status)) {
+          if (res.ok) lastGoodModel = model;
+          return { res, model, models, lastStatus: res.status, allMissing: false };
+        }
         lastStatus = res.status;
         const detail = await res.text().catch(() => "");
         console.error(`Gemini 일시 오류 ${res.status} (모델 ${model}, ${round + 1}라운드)`, detail.slice(0, 200));
@@ -122,10 +162,10 @@ async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
         console.error(`Gemini 호출 실패 (모델 ${model}, ${round + 1}라운드)`, err);
       }
     }
-    if (missing.size === MODELS.length) break;
+    if (models.length === 0 || missing.size === models.length) break;
     await sleep(1500);
   }
-  return { res: null, model: null, lastStatus, allMissing: missing.size === MODELS.length };
+  return { res: null, model: null, models, lastStatus, allMissing: missing.size === models.length };
 }
 
 type GeminiResponse = {
@@ -182,11 +222,11 @@ export async function POST(request: Request) {
 
   const userPrompt = `${TASKS[mode]}\n\n요약 데이터:\n${JSON.stringify(summary)}`;
 
-  const { res, model, allMissing } = await callGeminiWithRetry(apiKey, userPrompt);
+  const { res, model, models, allMissing } = await callGeminiWithRetry(apiKey, userPrompt);
   if (!res) {
     if (allMissing) {
       return fail(
-        `쓸 수 있는 모델을 찾지 못했어요. 환경변수 GEMINI_MODEL을 확인해주세요. (시도한 모델: ${MODELS.join(", ")})`,
+        `쓸 수 있는 모델을 찾지 못했어요. 환경변수 GEMINI_MODEL을 확인해주세요. (시도한 모델: ${models.join(", ") || "없음"})`,
         502,
         "MODEL"
       );
