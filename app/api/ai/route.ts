@@ -64,7 +64,10 @@ async function discoverModels(apiKey: string): Promise<string[]> {
 
 async function getModelOrder(apiKey: string): Promise<string[]> {
   const found = await discoverModels(apiKey);
-  return [...new Set([...(lastGoodModel ? [lastGoodModel] : []), ...CONFIGURED_MODELS, ...found])];
+  // 지정한 모델 다음에는 응답이 빠른 lite 모델을 먼저 시도 (짧은 조언 요청엔 충분해요)
+  const lite = found.filter((n) => /lite/.test(n));
+  const rest = found.filter((n) => !/lite/.test(n));
+  return [...new Set([...(lastGoodModel ? [lastGoodModel] : []), ...CONFIGURED_MODELS, ...lite, ...rest])];
 }
 // 구글 서버가 일시적으로 바쁠 때 나는 에러 번호들 — 이때는 자동으로 다시 시도
 const RETRYABLE = new Set([500, 502, 503, 504]);
@@ -122,8 +125,36 @@ function parseAdvice(text: string): Advice | null {
   }
 }
 
+// 3.x 모델은 생각(thinking)을 완전히 끌 수 없어서, '낮음'으로 줄여 응답 속도를 높여요.
+// 2.5 모델은 생각 예산 0으로 끄고, lite 모델은 기본값(가장 빠름)을 그대로 써요.
+const thinkingFor = (model: string): Record<string, string | number> | null => {
+  if (/lite/.test(model)) return null;
+  if (/^gemini-3/.test(model)) return { thinkingLevel: "low" };
+  if (/^gemini-2\.5/.test(model)) return { thinkingBudget: 0 };
+  return null;
+};
+
+function postGemini(apiKey: string, model: string, userPrompt: string, withThinking: boolean, timeoutMs: number) {
+  const thinking = withThinking ? thinkingFor(model) : null;
+  return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0.4,
+        responseMimeType: "application/json",
+        ...(thinking ? { thinkingConfig: thinking } : {}),
+      },
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
-  const deadline = Date.now() + 40000;
+  const startedAt = Date.now();
+  const deadline = startedAt + 40000;
   const models = await getModelOrder(apiKey);
   const missing = new Set<string>();
   let lastStatus: number | null = null;
@@ -132,18 +163,19 @@ async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
     for (const model of models) {
       if (missing.has(model)) continue;
       const remaining = deadline - Date.now();
-      if (remaining < 4000) return { res: null, model: null, models, lastStatus, allMissing: false };
+      if (remaining < 5000) return { res: null, model: null, models, ms: 0, lastStatus, allMissing: false };
+      const timeoutMs = Math.min(15000, remaining - 1000);
+      const t0 = Date.now();
       try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-            generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
-          }),
-          signal: AbortSignal.timeout(Math.min(9000, remaining - 1000)),
-        });
+        let res = await postGemini(apiKey, model, userPrompt, true, timeoutMs);
+        // 이 모델이 생각 설정을 받지 않으면(400) 설정 없이 한 번 더
+        if (res.status === 400 && thinkingFor(model)) {
+          const detail = await res.text().catch(() => "");
+          console.error(`Gemini 400 (모델 ${model}) — 생각 설정 없이 다시 시도`, detail.slice(0, 200));
+          const left = deadline - Date.now();
+          if (left < 3000) continue;
+          res = await postGemini(apiKey, model, userPrompt, false, Math.min(15000, left - 1000));
+        }
         if (res.status === 404) {
           missing.add(model);
           lastStatus = 404;
@@ -152,20 +184,20 @@ async function callGeminiWithRetry(apiKey: string, userPrompt: string) {
         }
         if (!RETRYABLE.has(res.status)) {
           if (res.ok) lastGoodModel = model;
-          return { res, model, models, lastStatus: res.status, allMissing: false };
+          return { res, model, models, ms: Date.now() - t0, lastStatus: res.status, allMissing: false };
         }
         lastStatus = res.status;
         const detail = await res.text().catch(() => "");
-        console.error(`Gemini 일시 오류 ${res.status} (모델 ${model}, ${round + 1}라운드)`, detail.slice(0, 200));
+        console.error(`Gemini 일시 오류 ${res.status} (모델 ${model}, ${round + 1}라운드, ${Date.now() - t0}ms)`, detail.slice(0, 200));
       } catch (err) {
         lastStatus = 504;
-        console.error(`Gemini 호출 실패 (모델 ${model}, ${round + 1}라운드)`, err);
+        console.error(`Gemini 호출 실패 (모델 ${model}, ${round + 1}라운드, ${Date.now() - t0}ms 만에 중단)`, err);
       }
     }
     if (models.length === 0 || missing.size === models.length) break;
     await sleep(1500);
   }
-  return { res: null, model: null, models, lastStatus, allMissing: missing.size === models.length };
+  return { res: null, model: null, models, ms: 0, lastStatus, allMissing: missing.size === models.length };
 }
 
 type GeminiResponse = {
@@ -222,7 +254,7 @@ export async function POST(request: Request) {
 
   const userPrompt = `${TASKS[mode]}\n\n요약 데이터:\n${JSON.stringify(summary)}`;
 
-  const { res, model, models, allMissing } = await callGeminiWithRetry(apiKey, userPrompt);
+  const { res, model, models, ms, allMissing } = await callGeminiWithRetry(apiKey, userPrompt);
   if (!res) {
     if (allMissing) {
       return fail(
@@ -237,7 +269,7 @@ export async function POST(request: Request) {
       "BUSY"
     );
   }
-  console.log(`Gemini 응답 성공 (모델 ${model})`);
+  console.log(`Gemini 응답 성공 (모델 ${model}, ${ms}ms)`);
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
